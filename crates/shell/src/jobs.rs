@@ -50,6 +50,7 @@ pub enum Msg {
     Pins(Vec<smooth_core::tasks::Shortcut>),
     Name(String, String),
     Recent(Vec<(String, String)>),
+    JumpList(String, Vec<os::apps::JumpItem>),
     Files(String, Vec<os::files::Hit>),
     Weather(Option<Weather>),
     Towns(Vec<Town>),
@@ -288,6 +289,13 @@ pub fn describe(link: &Link, exe: String) {
 pub fn recent(link: &Link) {
     let link = link.clone();
     thread("recent", move || link.send(Msg::Recent(os::apps::recent(6))));
+}
+pub fn jump_list(link: &Link, id: String, target: String) {
+    let link = link.clone();
+    let _ = std::thread::Builder::new().name("jumplist".into()).stack_size(512 * 1024).spawn(move || {
+        let items = os::apps::jump_list(&id, &target, 6);
+        link.send(Msg::JumpList(id, items));
+    });
 }
 pub fn wallpapers(link: &Link) {
     let link = link.clone();
