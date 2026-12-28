@@ -39,6 +39,13 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
             let open = windows > 0;
             let game = id.starts_with("steam:");
             let mut v = vec![];
+            if let Some(recent) = st.jump_lists.get(id).filter(|r| !r.is_empty()) {
+                v.push(Some(Item { glyph: QUESTION, label: tr("Recent").into(), act: Act::None, bad: false }));
+                for f in recent.iter().take(6) {
+                    v.push(i(if f.folder { g::FOLDER } else { g::FILE }, &f.name, Act::Url(f.path.clone())));
+                }
+                v.push(None);
+            }
             if open && !game {
                 v.push(i(g::ADD, tr("New window"), Act::NewWindow(id.clone())));
             } else if !open {

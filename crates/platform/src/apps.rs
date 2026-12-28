@@ -413,6 +413,132 @@ fn pin(list: &[u8]) -> Option<Shortcut> {
     }
 }
 
+/// One entry in an app's Jump List or recent documents.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JumpItem {
+    pub name: String,
+    pub path: String,
+    pub folder: bool,
+}
+
+/// Recently used files or folders belonging to one app: Windows Jump Lists first, then matching `Recent` links.
+pub fn jump_list(id: &str, target: &str, max: usize) -> Vec<JumpItem> {
+    use windows::Win32::UI::Shell::Common::IObjectArray;
+    if max == 0 {
+        return vec![];
+    }
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let mut out: Vec<JumpItem> = vec![];
+    let push_path = |out: &mut Vec<JumpItem>, name: String, path: String| {
+        if out.len() >= max || path.is_empty() || path.starts_with("\\\\") {
+            return;
+        }
+        let p = Path::new(&path);
+        if !p.exists() || out.iter().any(|x| x.path.eq_ignore_ascii_case(&path)) {
+            return;
+        }
+        let folder = p.is_dir();
+        let label = if name.is_empty() { p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.clone()) } else { name };
+        out.push(JumpItem { name: label, path, folder });
+    };
+
+    let mut aumids: Vec<String> = vec![];
+    let mut add_aumid = |s: &str| {
+        if !s.is_empty() && !s.starts_with(STEAM) && !s.contains(":\\") && !aumids.iter().any(|x| x.eq_ignore_ascii_case(s)) {
+            aumids.push(s.to_string());
+        }
+    };
+    add_aumid(id);
+    let exe = if !target.is_empty() { target } else { id };
+    let stem = Path::new(exe).file_stem().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
+    match stem.as_str() {
+        "excel" => add_aumid("Microsoft.Office.EXCEL.EXE.15"),
+        "winword" => add_aumid("Microsoft.Office.WINWORD.EXE.15"),
+        "powerpnt" => add_aumid("Microsoft.Office.POWERPNT.EXE.15"),
+        "explorer" => add_aumid(smooth_core::tasks::EXPLORER),
+        _ => {}
+    }
+
+    unsafe {
+        if let Ok(lists) = CoCreateInstance::<_, IApplicationDocumentLists>(&ApplicationDocumentLists, None, CLSCTX_INPROC_SERVER) {
+            for aumid in &aumids {
+                if out.len() >= max {
+                    break;
+                }
+                if lists.SetAppID(&HSTRING::from(aumid.as_str())).is_err() {
+                    continue;
+                }
+                for kind in [ADLT_RECENT, ADLT_FREQUENT] {
+                    if out.len() >= max {
+                        break;
+                    }
+                    let Ok(arr) = lists.GetList::<IObjectArray>(kind, max as u32) else { continue };
+                    let n = arr.GetCount().unwrap_or(0);
+                    for idx in 0..n {
+                        if out.len() >= max {
+                            break;
+                        }
+                        if let Ok(si) = arr.GetAt::<IShellItem>(idx) {
+                            let path = si.GetDisplayName(SIGDN_FILESYSPATH).map(take).unwrap_or_default();
+                            let name = si.GetDisplayName(SIGDN_NORMALDISPLAY).map(take).unwrap_or_default();
+                            push_path(&mut out, name, path);
+                        } else if let Ok(link) = arr.GetAt::<IShellLinkW>(idx) {
+                            let mut buf = [0u16; 1024];
+                            if link.GetPath(&mut buf, std::ptr::null_mut(), 0).is_ok() {
+                                let path = crate::util::text(&buf);
+                                let name = Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                                push_path(&mut out, name, path);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if out.len() < max {
+        let explorer = id.eq_ignore_ascii_case(smooth_core::tasks::EXPLORER) || stem == "explorer";
+        let exts: &[&str] = match stem.as_str() {
+            "excel" => &["xlsx", "xls", "xlsm", "xlsb", "csv"],
+            "winword" => &["docx", "doc", "rtf"],
+            "powerpnt" => &["pptx", "ppt"],
+            "notepad" | "notepad++" => &["txt", "log", "md", "ini", "json", "toml", "xml", "csv"],
+            "acrobat" | "acrord32" | "foxitpdfreader" | "foxitreader" | "sumatrapdf" => &["pdf"],
+            _ => &[],
+        };
+        if explorer || !exts.is_empty() {
+            if let Some(dir) = std::env::var_os("APPDATA") {
+                let dir = PathBuf::from(dir).join(r"Microsoft\Windows\Recent");
+                let mut v: Vec<_> = std::fs::read_dir(dir)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .filter(|f| f.path().extension().is_some_and(|e| e == "lnk"))
+                    .filter_map(|f| Some((f.metadata().ok()?.modified().ok()?, f.path())))
+                    .collect();
+                v.sort_by_key(|x| std::cmp::Reverse(x.0));
+                for (_, p) in v.into_iter().take(120) {
+                    if out.len() >= max {
+                        break;
+                    }
+                    let Some(t) = link_target(&p.to_string_lossy()) else { continue };
+                    let path = Path::new(&t);
+                    let matches = if explorer {
+                        path.is_dir()
+                    } else {
+                        path.is_file() && path.extension().and_then(|e| e.to_str()).is_some_and(|e| exts.iter().any(|x| e.eq_ignore_ascii_case(x)))
+                    };
+                    if matches {
+                        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        push_path(&mut out, name, t);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Recently used documents, newest first: name and full path.
 pub fn recent(max: usize) -> Vec<(String, String)> {
     let Some(dir) = std::env::var_os("APPDATA") else { return vec![] };

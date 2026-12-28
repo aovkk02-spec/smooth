@@ -412,6 +412,7 @@ pub struct State {
     pub wallpaper: Option<Rc<Bitmap>>,
     pub wallpapers: Vec<String>,
     pub recent: Vec<(String, String)>,
+    pub jump_lists: HashMap<String, Vec<os::apps::JumpItem>>,
     pub timer: Option<Timer>,
 
     // The interface itself.
@@ -497,6 +498,7 @@ impl State {
             wallpaper: None,
             wallpapers: vec![],
             recent: vec![],
+            jump_lists: Default::default(),
             timer: None,
             tab: Tab::Stash,
             day: Date::of(now),
