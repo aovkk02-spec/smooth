@@ -11,7 +11,7 @@ use smooth_core::removal::Remove;
 use smooth_core::stash::StashKind;
 use smooth_core::store::{OwnEvent, Todo};
 use smooth_core::{quickadd, Rect};
-use smooth_platform::{apps, audio, clipboard, media, net, notify, power, taskbar, tray, util, wallpaper, wins};
+use smooth_platform::{apps, audio, clipboard, keys, media, net, notify, power, taskbar, tray, util, wallpaper, wins};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::RECT;
 
@@ -429,7 +429,7 @@ impl App {
     fn windows_of(&self, id: &str, monitor: isize) -> Vec<isize> {
         self.st.windows_on(id, monitor).iter().map(|w| w.hwnd).collect()
     }
-    /// A click on an app: start it, show all its windows when several are open, or bring/minimize a single one.
+    /// A click on an app: start it, show all its windows first then cycle on repeated clicks (or Ctrl+click), or toggle a single window.
     fn app(&mut self, id: &str, at: At) {
         let w = self.windows_of(id, at.monitor);
         let Some(first) = w.first().copied() else {
@@ -437,8 +437,17 @@ impl App {
         };
         if w.len() > 1 {
             let what = What::Windows(id.to_string());
-            if self.is_open(&what, at.monitor) && !self.soft {
-                self.close(true);
+            let ctrl = keys::ctrl();
+            if ctrl || self.is_open(&what, at.monitor) {
+                let front = w.iter().position(|h| *h == self.st.active);
+                let away = front.is_some_and(|i| self.st.wins.iter().any(|x| x.hwnd == w[i] && x.minimized));
+                let next = if front.is_some() && !away { *w.last().unwrap() } else { first };
+                self.close(false);
+                self.poke(id, Poke::Hop(STEP));
+                wins::activate(next);
+                if !ctrl {
+                    self.open_soft(what, at.monitor, at.from);
+                }
             } else {
                 self.open(what, Some(at.monitor), Some(at.from));
             }
