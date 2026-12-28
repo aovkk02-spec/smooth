@@ -62,7 +62,7 @@ impl App {
             }
             Act::Close => self.close(true),
 
-            Act::App(id) => self.app(&id, at.monitor),
+            Act::App(id) => self.app(&id, at),
             Act::Windows(id) => self.open(What::Windows(id), Some(at.monitor), Some(at.from)),
             Act::Launch(id) => self.launch(id, false),
             Act::Admin(id) => self.launch(id, true),
@@ -429,31 +429,30 @@ impl App {
     fn windows_of(&self, id: &str, monitor: isize) -> Vec<isize> {
         self.st.windows_on(id, monitor).iter().map(|w| w.hwnd).collect()
     }
-    /// A click on an app: start it, bring it forward, put it away, or go to its next window.
-    fn app(&mut self, id: &str, monitor: isize) {
-        let w = self.windows_of(id, monitor);
-        let front = w.iter().position(|h| *h == self.st.active);
-        let away = front.is_some_and(|i| self.st.wins.iter().any(|x| x.hwnd == w[i] && x.minimized));
+    /// A click on an app: start it, show all its windows when several are open, or bring/minimize a single one.
+    fn app(&mut self, id: &str, at: At) {
+        let w = self.windows_of(id, at.monitor);
         let Some(first) = w.first().copied() else {
             return self.launch(id.to_string(), false);
         };
-        match front.filter(|_| !away) {
-            Some(i) if w.len() == 1 => {
-                self.close(false);
-                self.poke(id, Poke::Dip);
-                wins::minimize(w[i]);
+        if w.len() > 1 {
+            let what = What::Windows(id.to_string());
+            if self.is_open(&what, at.monitor) && !self.soft {
+                self.close(true);
+            } else {
+                self.open(what, Some(at.monitor), Some(at.from));
             }
-            Some(_) => {
-                self.close(false);
-                self.poke(id, Poke::Hop(STEP));
-                // The one at the very back comes next, so clicking again goes through all of them.
-                wins::activate(*w.last().unwrap());
-            }
-            None => {
-                self.close(false);
-                self.poke(id, Poke::Hop(STEP));
-                wins::activate(first);
-            }
+            return;
+        }
+        let away = self.st.wins.iter().any(|x| x.hwnd == first && x.minimized);
+        if self.st.active == first && !away {
+            self.close(false);
+            self.poke(id, Poke::Dip);
+            wins::minimize(first);
+        } else {
+            self.close(false);
+            self.poke(id, Poke::Hop(STEP));
+            wins::activate(first);
         }
     }
     /// A click on something an app said: bring it forward. Unlike a click on its icon, this never puts it away.
