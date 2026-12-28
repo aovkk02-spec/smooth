@@ -1,0 +1,141 @@
+name: sync-and-release
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      force_rebuild:
+        description: "Build and publish latest upstream tag even if release already exists"
+        required: false
+        default: "false"
+
+permissions: {}
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      should_build: ${{ steps.check.outputs.should_build }}
+      tag: ${{ steps.check.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: main
+      - name: Check upstream release and apply mods cleanly
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force_rebuild || 'false' }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote add upstream https://github.com/fursonek/smooth.git 2>/dev/null || true
+          git fetch upstream --tags
+
+          BASE_VER="$(awk -F'"' '/^version = "/{print $2; exit}' Cargo.toml)"
+          BASE_TAG="v${BASE_VER}"
+          UPSTREAM_TAG="$(gh release list --repo fursonek/smooth --exclude-drafts --exclude-pre-releases --limit 1 --json tagName -q '.[0].tagName')"
+
+          echo "Mod base tag: ${BASE_TAG}"
+          echo "Upstream latest: ${UPSTREAM_TAG}"
+
+          if [ -z "${UPSTREAM_TAG}" ]; then
+            echo "Could not determine upstream release tag."
+            exit 1
+          fi
+
+          if [ "${FORCE}" != "true" ] && gh release view "${UPSTREAM_TAG}" >/dev/null 2>&1; then
+            echo "Release ${UPSTREAM_TAG} already published on fork."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            echo "tag=${UPSTREAM_TAG}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          MOD_COMMITS="$(git rev-list --reverse "refs/tags/${BASE_TAG}..HEAD" -- crates/)"
+          echo "Mod commits to apply:"
+          echo "${MOD_COMMITS}"
+
+          git checkout -B release-branch "refs/tags/${UPSTREAM_TAG}"
+          if [ -n "${MOD_COMMITS}" ]; then
+            git cherry-pick ${MOD_COMMITS}
+          fi
+
+          git push -f origin release-branch
+          echo "should_build=true" >> "$GITHUB_OUTPUT"
+          echo "tag=${UPSTREAM_TAG}" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: sync
+    if: needs.sync.outputs.should_build == 'true'
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      TAG: ${{ needs.sync.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: release-branch
+          persist-credentials: false
+      - name: Extract release notes
+        run: |
+          v="${TAG#v}"
+          grep -qx "version = \"$v\"" Cargo.toml
+          awk -v v="$v" '/^## /{on = ($2 == v)} on && !/^## /' CHANGELOG.md > notes.md
+          cat <<'EOF' >> notes.md
+
+          ### Custom Mods
+          - Left-clicking an app with multiple windows immediately shows all its windows instead of cycling.
+          - Right-clicking an app shows recent files (Windows Jump Lists + recent documents).
+          EOF
+      - run: rustup update stable --no-self-update && rustup default stable
+      - run: cargo test --workspace --locked
+      - run: cargo build --release --locked -p smooth-shell
+      - name: Verify version string
+        run: test "$(target/release/smooth.exe --version | tr -d '\r')" = "Smooth ${TAG#v}"
+      - run: mkdir -p out && cp target/release/smooth.exe notes.md out && cd out && sha256sum -t smooth.exe > SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: modded-release
+          path: out
+          if-no-files-found: error
+
+  publish:
+    needs: [sync, build]
+    if: needs.sync.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.sync.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: release-branch
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: modded-release
+          path: out
+      - run: sha256sum --check --strict SHA256SUMS.txt
+        working-directory: out
+      - name: Create or update release
+        run: |
+          set -euo pipefail
+          git tag -f "$TAG" HEAD
+          git push -f origin "refs/tags/$TAG"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" out/smooth.exe out/SHA256SUMS.txt --clobber
+            gh release edit "$TAG" --title "Smooth ${TAG#v} (Mod)" --notes-file out/notes.md
+          else
+            gh release create "$TAG" out/smooth.exe out/SHA256SUMS.txt --title "Smooth ${TAG#v} (Mod)" --notes-file out/notes.md
+          fi
